@@ -12,8 +12,12 @@ import numpy as np
 import pandas as pd
 
 from .config import (
+    ADAPTIVE_DAYS_MAX,
+    ADAPTIVE_DAYS_MIN,
+    ADAPTIVE_DISTANCE_KM,
     COASTAL_BOXES,
     COASTAL_DIST_KM,
+    DAY_OFFSETS,
     GRID_RES,
     N_LAT,
     N_LON,
@@ -152,6 +156,76 @@ def label_coast(tracks: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+EARTH_RADIUS_KM = 6371.0
+KT_TO_KMH = 1.852
+
+
+def haversine_km(lat1, lon1, lat2, lon2) -> np.ndarray:
+    la1, lo1, la2, lo2 = (np.radians(np.asarray(v, dtype="float64")) for v in (lat1, lon1, lat2, lon2))
+    a = np.sin((la2 - la1) / 2) ** 2 + np.cos(la1) * np.cos(la2) * np.sin((lo2 - lo1) / 2) ** 2
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+
+def add_translation_speed(tracks: pd.DataFrame, hours: int = 6) -> pd.DataFrame:
+    """관측점별 이동 속도(kt). 같은 태풍의 정확히 ±hours 관측으로 중앙 차분, 한쪽만 있으면 편측 차분.
+
+    add_intensity_change와 같은 시간 기준 self-merge라 관측 공백을 건너뛰어 잇지 않는다.
+    """
+    base = tracks[["sid", "time", "lat", "lon"]]
+    nxt = base.assign(time=base["time"] - pd.Timedelta(hours=hours)).rename(columns={"lat": "lat_n", "lon": "lon_n"})
+    prv = base.assign(time=base["time"] + pd.Timedelta(hours=hours)).rename(columns={"lat": "lat_p", "lon": "lon_p"})
+    out = tracks.merge(nxt, on=["sid", "time"], how="left").merge(prv, on=["sid", "time"], how="left")
+    both = out["lat_n"].notna() & out["lat_p"].notna()
+    la0 = np.where(both | out["lat_n"].isna(), out["lat_p"], out["lat"])
+    lo0 = np.where(both | out["lon_n"].isna(), out["lon_p"], out["lon"])
+    la1 = np.where(out["lat_n"].notna(), out["lat_n"], out["lat"])
+    lo1 = np.where(out["lon_n"].notna(), out["lon_n"], out["lon"])
+    span_h = np.where(both, 2 * hours, hours)
+    out["speed_kt"] = haversine_km(la0, lo0, la1, lo1) / span_h / KT_TO_KMH   # 둘 다 없으면 NaN
+    return out.drop(columns=["lat_n", "lon_n", "lat_p", "lon_p"])
+
+
+def adaptive_window_days(speed_kt, distance_km: float = ADAPTIVE_DISTANCE_KM,
+                         k_min: int = ADAPTIVE_DAYS_MIN, k_max: int = ADAPTIVE_DAYS_MAX,
+                         fallback: int = max(DAY_OFFSETS)) -> np.ndarray:
+    """이동 속도 → 비교 창 k일. 태풍 중심이 distance_km만큼 떨어져 있던(떨어질) 시점을 통과 전(후)으로 본다.
+
+    느린 태풍일수록 한 지점에 오래 머물러 냉각이 늦게까지 이어지므로 창이 길어진다.
+    정지(속도 0)는 k_max, 속도를 계산할 수 없는 점(전후 6시간 관측 없음)은 fallback(고정 창).
+    """
+    v = np.asarray(speed_kt, dtype="float64")
+    km_per_day = v * KT_TO_KMH * 24.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        k = np.ceil(distance_km / km_per_day)
+    k = np.where(np.isnan(v), fallback, np.clip(k, k_min, k_max))
+    return k.astype("int32")
+
+
+def point_day_offsets(tracks: pd.DataFrame, window_col: str = "window_days",
+                      base: Sequence[int] = DAY_OFFSETS) -> pd.DataFrame:
+    """관측점별 조인 날짜 오프셋: 고정 창(base) ∪ 자기 창(−k, +k). 겹치는 오프셋은 한 번만 (중복 집계 방지)."""
+    ids = tracks["point_id"].to_numpy()
+    k = tracks[window_col].to_numpy(dtype="int32")
+    parts = [pd.DataFrame({"point_id": ids, "day_offset": np.full(len(ids), d, dtype="int32")}) for d in base]
+    parts += [pd.DataFrame({"point_id": ids, "day_offset": -k}), pd.DataFrame({"point_id": ids, "day_offset": k})]
+    out = pd.concat(parts, ignore_index=True).drop_duplicates()
+    out["day_offset"] = out["day_offset"].astype("int32")
+    return out.sort_values(["point_id", "day_offset"]).reset_index(drop=True)
+
+
+def add_adaptive_cooling(metrics: pd.DataFrame, window_col: str = "window_days") -> pd.DataFrame:
+    """관측점별 창으로 cooling_adapt = sst_p{k} − sst_m{k}. 해당 열이 없거나 값이 없으면 NaN."""
+    out = metrics.copy()
+    out["cooling_adapt"] = np.nan
+    for k in pd.unique(out[window_col].dropna()):
+        k = int(k)
+        pre, post = f"sst_m{k}", f"sst_p{k}"
+        if pre in out.columns and post in out.columns:
+            sel = out[window_col] == k
+            out.loc[sel, "cooling_adapt"] = out.loc[sel, post] - out.loc[sel, pre]
+    return out
+
+
 def add_grid_keys(tracks: pd.DataFrame) -> pd.DataFrame:
     out = tracks.copy()
     out["date"] = out["time"].dt.normalize()
@@ -165,6 +239,7 @@ def add_grid_keys(tracks: pd.DataFrame) -> pd.DataFrame:
 def build_tracks(raw: pd.DataFrame, years: Iterable[int], region: Region) -> pd.DataFrame:
     t = clean_tracks(raw, years, region)
     t = add_intensity_change(t, 24)
+    t = add_translation_speed(t)
     t = label_coast(t)
     return add_grid_keys(t)
 
@@ -194,6 +269,19 @@ def sst_frame(date, lat, lon, sst, anom) -> pd.DataFrame:
 
 def expand_keys(tracks: pd.DataFrame, offsets: pd.DataFrame) -> pd.DataFrame:
     k = tracks[["point_id", "date", "lat_idx", "lon_idx"]].merge(offsets, how="cross")
+    return _shift_keys(k)
+
+
+def expand_point_keys(tracks: pd.DataFrame, neighbors: pd.DataFrame, point_days: pd.DataFrame) -> pd.DataFrame:
+    """관측점마다 날짜 오프셋이 다를 때: (point_id, day_offset) × 이웃 (di, dj)."""
+    k = (tracks[["point_id", "date", "lat_idx", "lon_idx"]]
+         .merge(point_days, on="point_id")
+         .merge(neighbors[["di", "dj"]], how="cross"))
+    return _shift_keys(k)
+
+
+def _shift_keys(k: pd.DataFrame) -> pd.DataFrame:
+    k = k.copy()
     k["date"] = (pd.to_datetime(k["date"]) + pd.to_timedelta(k["day_offset"], unit="D")).dt.date
     k["lat_idx"] = (k["lat_idx"] + k["di"]).clip(0, N_LAT - 1)
     k["lon_idx"] = (k["lon_idx"] + k["dj"]) % N_LON
@@ -219,9 +307,16 @@ def pivot_point_sst(agg: pd.DataFrame) -> pd.DataFrame:
     return wide
 
 
-def join_pandas(tracks: pd.DataFrame, sst: pd.DataFrame, offsets: pd.DataFrame) -> pd.DataFrame:
-    """Spark 결과 교차검증용 기준 구현 (소규모 데이터 전용)."""
-    keys = expand_keys(tracks, offsets)
+def join_pandas(tracks: pd.DataFrame, sst: pd.DataFrame, offsets: pd.DataFrame,
+                point_days: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Spark 결과 교차검증용 기준 구현 (소규모 데이터 전용).
+
+    point_days가 있으면 offsets의 이웃 (di, dj)만 쓰고 날짜는 관측점별 오프셋을 쓴다.
+    """
+    if point_days is None:
+        keys = expand_keys(tracks, offsets)
+    else:
+        keys = expand_point_keys(tracks, offsets[["di", "dj"]].drop_duplicates(), point_days)
     s = sst[["date", "lat_idx", "lon_idx", "sst", "anom"]]
     joined = keys.merge(s, on=["date", "lat_idx", "lon_idx"], how="inner")
     return pivot_point_sst(aggregate_point_sst(joined))

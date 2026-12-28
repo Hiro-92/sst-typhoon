@@ -52,6 +52,7 @@ tests/test_core.py  합성 데이터 테스트 (Spark 불필요)
 | 풍속은 `USA_WIND`(JTWC 1분 평균)만 | JMA 10분 평균과 섞으면 강도 변화량이 평균 시간 차이로 왜곡 |
 | `TRACK_TYPE=MAIN`, `NATURE=TS`, 6시간 정규 시각만 | 재분석 반영 주 궤적, 열대 구조일 때만 SST 영향 해석이 유효, 보간점 제외 |
 | 사전 SST = 통과 3일 전, 냉각 = (3일 후 − 3일 전) | 태풍 자신이 만든 냉각이 사전 환경값에 섞이지 않도록 |
+| 속도 맞춤 창은 기본값이 아닌 옵션(`--window adaptive`), 고정 창 결과와 함께 계산 | 기존 결과를 그대로 재현하면서, 같은 관측점끼리 두 창을 비교할 수 있도록 |
 
 ## 데스크탑 셋업 (WSL2, 1회)
 
@@ -83,7 +84,7 @@ pip install -r requirements.txt
 pip install -e .                                # ★ Spark 워커 프로세스가 sstpipe를 import하려면 필수
 
 echo 'export SST_DATA_DIR=$HOME/sstdata' >> ~/.bashrc && source ~/.bashrc
-pytest -q                                       # 10 passed
+pytest -q                                       # 17 passed
 ```
 
 > **데이터는 반드시 WSL 내부(`~/sstdata`)에 둔다.** 코드는 `/mnt/c`에 있어도 무방하지만,
@@ -118,6 +119,19 @@ python -m sstpipe.analyze --cores 8
 python -m sstpipe.visualize
 ```
 
+### 선택 — 이동 속도 맞춤 비교 창
+
+```bash
+python -m sstpipe.tracks --years 2015-2024                    # speed_kt 열 추가 (기존 parquet이면 analyze가 계산)
+python -m sstpipe.analyze --cores 8 --window adaptive          # cooling(고정 ±3일) + cooling_adapt(관측점별 ±k일)
+python -m sstpipe.analyze --cores 8 --window adaptive --adaptive-distance-km 1000   # 거리 기준 민감도
+```
+
+- 이동 속도 `speed_kt`: 같은 태풍의 ±6시간 관측으로 중앙 차분(한쪽만 있으면 편측 차분). 전후 관측이 없으면 고정 창(3일)을 쓴다.
+- 창 길이 k = ceil(1300 km ÷ 하루 이동 거리)를 2~5일로 자른다. 1300 km는 중앙값 속도 10.4 kt에서 k = 3(고정 창과 같음)이 되도록 정한 값이다. 예: 4.7 kt → 5일, 20 kt → 2일.
+- 관측점마다 고정 오프셋(−3, 0, +3)과 자기 창(−k, +k)의 합집합만 조인하므로, 겹치는 날짜는 한 번만 읽고 고정 창 결과는 바뀌지 않는다.
+- `summary.json`의 `adaptive_window`에 창 길이 분포, 풍속↔냉각 상관(같은 관측점에서 고정 창과 비교), 이동 속도↔냉각 상관이 들어가고, `table_4.csv`가 속도 맞춤 창의 등급별 냉각이다.
+
 ### 3단계 — 성능 측정 (1년치 고정, 데스크탑 1대에서만)
 
 ```bash
@@ -139,7 +153,7 @@ python -m sstpipe.visualize                                                     
 
 | 파일 | 내용 |
 |---|---|
-| `point_metrics.parquet/.csv` | 관측점별 궤적 + `sst_m3/0/p3`, `anom_*`, `cooling`, `dv24`, `is_ri`, `is_reint`, `coast` |
+| `point_metrics.parquet/.csv` | 관측점별 궤적 + `sst_m3/0/p3`, `anom_*`, `cooling`, `dv24`, `is_ri`, `is_reint`, `coast` (`--window adaptive`이면 `speed_kt`, `window_days`, `cooling_adapt`, `sst_m2~p5` 추가) |
 | `summary.json`, `summary.md` | 상관계수(Pearson/Spearman), 재발달 비교(Mann-Whitney), 교차검증 결과 |
 | `table_1~3.csv`, `storm_level.csv` | 편차 구간별 강도 변화, 등급별 냉각, 연안 요약, 태풍 단위 집계 |
 | `join_plan.txt` | Spark 물리 실행 계획 (발표 근거 자료) |
@@ -150,7 +164,7 @@ python -m sstpipe.visualize                                                     
 
 - 같은 태풍의 6시간 관측점들은 독립이 아니다 → 관측점 단위 p-value는 과대평가. `storm_level.csv` 결과를 함께 제시하고 "인과"가 아닌 "경향"으로 서술한다.
 - OISST v2.1 AVHRR는 적외선 위성 SST와 선박·부이 관측을 최적 내삽한 산출물이다. 구름이 많은 태풍 아래 냉각은 내삽에 더 의존해 실제보다 작게 나타났을 수 있다(Reynolds et al., 2007 근거의 추정, 크기는 미확인).
-- 냉각은 이동 속도와 관계없이 통과 ±3일 고정 창으로 정의했다. 창을 ±2·±5일로 바꿔도 결론은 같았지만 태풍별로 창을 맞추지는 않았다.
+- 기본 결과의 냉각은 이동 속도와 관계없이 통과 ±3일 고정 창으로 정의했다. 창을 ±2·±5일로 바꿔도 결론은 같았다. 관측점별 속도 맞춤 창은 `--window adaptive`로 계산할 수 있으며, 위 주요 결과 표의 수치는 고정 창 기준이다.
 - 냉각을 계산할 수 없는 118점(2.1%)은 모두 상륙 후 내륙 관측점이다(이웃 49셀이 전부 육지).
 - 연안 구역은 위경도 박스 + `DIST2LAND ≤ 300km` 근사이며 국경 정밀도가 아니다.
 - 분석 범위는 바다–태풍 상호작용이다. 육지 기온·강수 영향, 연직 시어·혼합층 깊이 등 다른 변수는 포함하지 않았다.
@@ -161,7 +175,7 @@ python -m sstpipe.visualize                                                     
 1. 마이크로파 위성 SST로 냉각 크기를 다시 비교한다.
 2. 물리 코어 수(6) 이하의 동시 실행에서도 디코딩이 느려지는지 측정한다.
 3. 10년치 데이터와 다중 노드 클러스터에서 코어 수별로 다시 측정해 고정비 비중이 줄어드는지 확인한다.
-4. 태풍별 이동 속도에 맞춘 비교 창과 연직 시어·혼합층 깊이 등의 변수를 더한다.
+4. 태풍별 이동 속도에 맞춘 비교 창과 연직 시어·혼합층 깊이 등의 변수를 더한다. → 비교 창은 `--window adaptive`로 구현했다(10년치 결과는 아직 실행하지 않음). 연직 시어·혼합층 깊이는 남아 있다.
 5. 태풍 궤적과 국내 기온·강수 관측을 연결할 수 있는지 검토한다.
 
 ## 참고 자료
