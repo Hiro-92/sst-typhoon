@@ -84,7 +84,7 @@ pip install -r requirements.txt
 pip install -e .                                # ★ Spark 워커 프로세스가 sstpipe를 import하려면 필수
 
 echo 'export SST_DATA_DIR=$HOME/sstdata' >> ~/.bashrc && source ~/.bashrc
-pytest -q                                       # 17 passed
+pytest -q                                       # 19 passed
 ```
 
 > **데이터는 반드시 WSL 내부(`~/sstdata`)에 둔다.** 코드는 `/mnt/c`에 있어도 무방하지만,
@@ -138,7 +138,11 @@ python -m sstpipe.analyze --cores 8 --window adaptive --adaptive-distance-km 100
 python -m sstpipe.benchmark --years 2022 --cores 1,2,4,8 --repeats 3                 # warm cache
 sudo -v && python -m sstpipe.benchmark --years 2022 --cores 1,2,4,8 --repeats 3 --drop-caches   # cold cache
 python -m sstpipe.visualize                                                         # fig4 생성
+python -m sstpipe.benchmark --years 2022 --modes serial,mp-decode --cores 1,2,3,4,5,6,8 --repeats 3   # 파일당 디코딩 시간
 ```
+
+- `mp-decode`는 프레임워크 없이 multiprocessing 프로세스 풀(spawn)로 같은 작업을 나누고, 파일 1개 디코딩 시간을 워커 안에서 잰다. 풀 기동·import 시간은 `startup_seconds`로 따로 기록한다.
+- `benchmark.csv`에 `decode_ms_median/mean/p90`가 들어가고, 요약 표의 `decode_slowdown`은 파일당 디코딩 시간이 serial 대비 몇 배인지다(1.0이면 동시 실행에 따른 감속 없음). 물리 코어 수(6) 전후로 이 값이 언제부터 1보다 커지는지 보면 된다.
 
 - 측정 중에는 다른 무거운 프로그램(로컬 LLM, 게임, 브라우저 다수 탭)을 끈다.
 - 각 실행은 별도 프로세스이며 코어 수·방식별 3회 반복의 중앙값을 보고한다. warm 39회 + cold 39회 모두 결과 checksum(9026.927)이 일치했다.
@@ -173,7 +177,7 @@ python -m sstpipe.visualize                                                     
 ## 향후 과제
 
 1. 마이크로파 위성 SST로 냉각 크기를 다시 비교한다.
-2. 물리 코어 수(6) 이하의 동시 실행에서도 디코딩이 느려지는지 측정한다.
+2. 물리 코어 수(6) 이하의 동시 실행에서도 디코딩이 느려지는지 측정한다. → 측정 모드 `mp-decode`를 추가했다(위 3단계). 데스크탑 측정은 아직 하지 않았다.
 3. 10년치 데이터와 다중 노드 클러스터에서 코어 수별로 다시 측정해 고정비 비중이 줄어드는지 확인한다.
 4. 태풍별 이동 속도에 맞춘 비교 창과 연직 시어·혼합층 깊이 등의 변수를 더한다. → 비교 창은 `--window adaptive`로 구현했다(10년치 결과는 아직 실행하지 않음). 연직 시어·혼합층 깊이는 남아 있다.
 5. 태풍 궤적과 국내 기온·강수 관측을 연결할 수 있는지 검토한다.
