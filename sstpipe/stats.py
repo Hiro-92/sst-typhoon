@@ -34,12 +34,12 @@ def anomaly_vs_intensification(m: pd.DataFrame) -> pd.DataFrame:
              .round(3).reset_index())
 
 
-def cooling_by_category(m: pd.DataFrame) -> pd.DataFrame:
-    d = m.dropna(subset=["cooling"]).copy()
+def cooling_by_category(m: pd.DataFrame, col: str = "cooling") -> pd.DataFrame:
+    d = m.dropna(subset=[col]).copy()
     d["category"] = pd.cut(d["wind_kt"], WIND_BINS, labels=WIND_LABELS, right=False)
     return (d.groupby("category", observed=False)
-             .agg(n=("cooling", "size"), median_cooling=("cooling", "median"),
-                  mean_cooling=("cooling", "mean"))
+             .agg(n=(col, "size"), median_cooling=(col, "median"),
+                  mean_cooling=(col, "mean"))
              .round(3).reset_index())
 
 
@@ -72,10 +72,26 @@ def coastal_summary(m: pd.DataFrame) -> pd.DataFrame:
 
 def storm_level(m: pd.DataFrame) -> pd.DataFrame:
     """자기상관 완화용 태풍 단위 집계: 평균 사전 SST 편차 vs 생애 최대 풍속."""
-    return (m.groupby(["sid", "name", "season"], as_index=False)
-             .agg(points=("point_id", "size"), mean_anom_m3=("anom_m3", "mean"),
-                  max_wind=("wind_kt", "max"), mean_cooling=("cooling", "mean"),
-                  ri_points=("is_ri", "sum")))
+    agg = dict(points=("point_id", "size"), mean_anom_m3=("anom_m3", "mean"),
+               max_wind=("wind_kt", "max"), mean_cooling=("cooling", "mean"),
+               ri_points=("is_ri", "sum"))
+    if "cooling_adapt" in m.columns:
+        agg |= dict(mean_cooling_adapt=("cooling_adapt", "mean"), mean_speed_kt=("speed_kt", "mean"))
+    return m.groupby(["sid", "name", "season"], as_index=False).agg(**agg)
+
+
+def adaptive_window_summary(m: pd.DataFrame) -> dict:
+    """속도 맞춤 창: 창 길이 분포와 냉각 상관을 고정 창과 같은 점끼리 비교."""
+    both = m.dropna(subset=["cooling", "cooling_adapt"])
+    sl = storm_level(m)
+    return {
+        "window_days_counts": {int(k): int(v) for k, v in m["window_days"].value_counts().sort_index().items()},
+        "corr_wind_vs_cooling_adapt": _corr(m["wind_kt"], m["cooling_adapt"]),
+        "corr_wind_vs_cooling_same_points": _corr(both["wind_kt"], both["cooling"]),
+        "corr_speed_vs_cooling_fixed": _corr(m["speed_kt"], m["cooling"]),
+        "corr_speed_vs_cooling_adapt": _corr(m["speed_kt"], m["cooling_adapt"]),
+        "storm_level_corr_maxwind_vs_cooling_adapt": _corr(sl["max_wind"], sl["mean_cooling_adapt"]),
+    }
 
 
 def summarize(m: pd.DataFrame) -> dict:
@@ -88,7 +104,7 @@ def summarize(m: pd.DataFrame) -> dict:
         "corr_wind_vs_cooling": _corr(m["wind_kt"], m["cooling"]),
         "storm_level_corr_anom_vs_maxwind": _corr(sl["mean_anom_m3"], sl["max_wind"]),
         "reintensification": reint_comparison(m),
-    }
+    } | ({"adaptive_window": adaptive_window_summary(m)} if "cooling_adapt" in m.columns else {})
 
 
 def to_markdown(summary: dict, tables: dict[str, pd.DataFrame]) -> str:
@@ -96,7 +112,10 @@ def to_markdown(summary: dict, tables: dict[str, pd.DataFrame]) -> str:
     for k in ("corr_anom_m3_vs_dv24", "corr_sst_m3_vs_dv24", "corr_wind_vs_cooling",
               "storm_level_corr_anom_vs_maxwind"):
         lines.append(f"- **{k}**: {summary[k]}")
-    lines += [f"- **reintensification**: {summary['reintensification']}", ""]
+    lines += [f"- **reintensification**: {summary['reintensification']}"]
+    if "adaptive_window" in summary:
+        lines += [f"- **adaptive_window**: {summary['adaptive_window']}"]
+    lines += [""]
     for name, t in tables.items():
         try:
             body = t.to_markdown(index=False)      # tabulate 필요

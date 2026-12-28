@@ -178,3 +178,85 @@ def test_stats_pipeline(raw_tracks):
     assert len(stats.cooling_by_category(m)) == 7
     md = stats.to_markdown(s, {"t": stats.cooling_by_category(m)})
     assert md.startswith("# 분석 결과 요약")
+
+
+# --------------------------------------------------------------------------- #
+# 이동 속도 맞춤 비교 창
+# --------------------------------------------------------------------------- #
+
+def test_translation_speed(raw_tracks):
+    t = core.add_translation_speed(core.clean_tracks(raw_tracks, [2022], REGION))
+    # 합성 궤적은 6시간마다 위도 +0.5°, 경도 −0.5° → 중앙 차분 = 12시간에 두 스텝
+    d = core.haversine_km(t["lat"].shift(1), t["lon"].shift(1), t["lat"].shift(-1), t["lon"].shift(-1))
+    mid = t.index[1:-1]
+    assert np.allclose(t.loc[mid, "speed_kt"], d[1:-1] / 12 / core.KT_TO_KMH)
+    # 양 끝은 편측 차분, 값은 있다
+    assert t["speed_kt"].notna().all()
+    assert 5 < t["speed_kt"].median() < 9     # ≈ 76km / 6h ≈ 6.9kt
+    # 위도 1° ≈ 111km 확인
+    assert abs(core.haversine_km(0, 130, 1, 130) - 111.19) < 0.1
+
+
+def test_translation_speed_isolated_point():
+    t = pd.DataFrame({"sid": ["X"], "time": [pd.Timestamp("2022-09-01")], "lat": [20.0], "lon": [130.0]})
+    assert core.add_translation_speed(t)["speed_kt"].isna().all()
+
+
+def test_adaptive_window_days():
+    # 10.4kt(README 중앙값) → 고정 창과 같은 3일, 느릴수록 길고 빠를수록 짧다. 범위 밖은 2~5일로 자른다
+    k = core.adaptive_window_days([10.4, 4.7, 20.0, 40.0, 0.0, np.nan])
+    assert k.tolist() == [3, 5, 2, 2, 5, 3]
+    assert core.adaptive_window_days([10.4], distance_km=2000).tolist() == [5]
+
+
+def test_point_day_offsets_no_duplicates():
+    t = pd.DataFrame({"point_id": [0, 1, 2], "window_days": [3, 2, 5]})
+    pdays = core.point_day_offsets(t)
+    got = pdays.groupby("point_id")["day_offset"].apply(list).to_dict()
+    assert got == {0: [-3, 0, 3], 1: [-3, -2, 0, 2, 3], 2: [-5, -3, 0, 3, 5]}
+    assert not pdays.duplicated().any()      # k = 3이 고정 창과 겹쳐도 한 번만 집계
+
+
+def test_join_pandas_adaptive_cooling(raw_tracks):
+    """SST가 날짜에 따라 −0.5°C/일로 선형 감소 → cooling_adapt = −0.5 × 2k, 고정 cooling = −3."""
+    tracks = core.build_tracks(raw_tracks, [2022], REGION)
+    tracks["window_days"] = np.where(tracks.index % 2 == 0, 2, 5).astype("int32")   # 두 창이 섞이도록 지정
+    dates = pd.date_range("2022-08-15", "2022-09-15", freq="D")
+    d0 = pd.Timestamp("2022-08-15")
+    sst = _synthetic_sst(dates, lambda d, la, lo: np.full(la.shape, 30.0 - 0.5 * (d - d0).days))
+    pdays = core.point_day_offsets(tracks)
+    wide = core.join_pandas(tracks, sst, core.key_offsets(4, (-3, 0, 3)), pdays)
+    m = core.add_adaptive_cooling(tracks.merge(wide, on="point_id"))
+    assert np.allclose(m["cooling"], -3.0)
+    assert np.allclose(m["cooling_adapt"], -0.5 * 2 * m["window_days"])
+    assert (m["n_m3"] == 49).all()            # 고정 창 집계는 중복 없이 그대로
+
+
+def test_join_pandas_adaptive_matches_fixed_when_k3(raw_tracks):
+    tracks = core.build_tracks(raw_tracks, [2022], REGION)
+    tracks["window_days"] = np.int32(3)
+    rng = np.random.default_rng(1)
+    dates = pd.date_range("2022-08-20", "2022-09-10", freq="D")
+    sst = _synthetic_sst(dates, lambda d, la, lo: 28 + rng.normal(0, 0.5, la.shape))
+    fixed = core.join_pandas(tracks, sst, core.key_offsets(4, (-3, 0, 3)))
+    adapt = core.join_pandas(tracks, sst, core.key_offsets(4, (-3, 0, 3)), core.point_day_offsets(tracks))
+    m = core.add_adaptive_cooling(tracks.merge(adapt, on="point_id"))
+    pd.testing.assert_frame_equal(fixed, adapt)
+    assert np.allclose(m["cooling_adapt"], m["cooling"])
+
+
+def test_stats_adaptive_summary(raw_tracks):
+    tracks = core.build_tracks(raw_tracks, [2022], REGION)
+    tracks["window_days"] = core.adaptive_window_days(tracks["speed_kt"])
+    rng = np.random.default_rng(2)
+    dates = pd.date_range("2022-08-15", "2022-09-15", freq="D")
+    sst = _synthetic_sst(dates, lambda d, la, lo: 28 + rng.normal(0, 0.5, la.shape))
+    wide = core.join_pandas(tracks, sst, core.key_offsets(2, (-3, 0, 3)), core.point_day_offsets(tracks))
+    m = core.add_adaptive_cooling(tracks.merge(wide, on="point_id"))
+    s = stats.summarize(m)
+    aw = s["adaptive_window"]
+    assert sum(aw["window_days_counts"].values()) == len(m)
+    assert "n" in aw["corr_wind_vs_cooling_adapt"]
+    assert "mean_cooling_adapt" in stats.storm_level(m).columns
+    assert len(stats.cooling_by_category(m, "cooling_adapt")) == 7
+    assert "adaptive_window" in stats.to_markdown(s, {})
