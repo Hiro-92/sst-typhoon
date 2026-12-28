@@ -84,7 +84,7 @@ pip install -r requirements.txt
 pip install -e .                                # ★ Spark 워커 프로세스가 sstpipe를 import하려면 필수
 
 echo 'export SST_DATA_DIR=$HOME/sstdata' >> ~/.bashrc && source ~/.bashrc
-pytest -q                                       # 19 passed
+pytest -q                                       # 25 passed
 ```
 
 > **데이터는 반드시 WSL 내부(`~/sstdata`)에 둔다.** 코드는 `/mnt/c`에 있어도 무방하지만,
@@ -131,6 +131,22 @@ python -m sstpipe.analyze --cores 8 --window adaptive --adaptive-distance-km 100
 - 창 길이 k = ceil(1300 km ÷ 하루 이동 거리)를 2~5일로 자른다. 1300 km는 중앙값 속도 10.4 kt에서 k = 3(고정 창과 같음)이 되도록 정한 값이다. 예: 4.7 kt → 5일, 20 kt → 2일.
 - 관측점마다 고정 오프셋(−3, 0, +3)과 자기 창(−k, +k)의 합집합만 조인하므로, 겹치는 날짜는 한 번만 읽고 고정 창 결과는 바뀌지 않는다.
 - `summary.json`의 `adaptive_window`에 창 길이 분포, 풍속↔냉각 상관(같은 관측점에서 고정 창과 비교), 이동 속도↔냉각 상관이 들어가고, `table_4.csv`가 속도 맞춤 창의 등급별 냉각이다.
+
+### 선택 — 국내 지상 관측(ASOS)과 연결
+
+기상청 자료는 로그인이나 API 키가 필요해 직접 받아 둔다.
+
+- ASOS 일자료: 기상자료개방포털 > 지상 > 종관기상관측(ASOS) > 일자료 CSV, 또는 공공데이터포털 '기상청_지상(종관, ASOS) 일자료 조회서비스'(`getWthrDataList`) 응답 JSON
+- 관측지점정보: 기상자료개방포털 > 메타데이터 > 관측지점정보 CSV (지점번호·시작일·종료일·위도·경도)
+
+```bash
+python -m sstpipe.land --asos ~/sstdata/raw/asos_daily.csv --stations ~/sstdata/raw/asos_stations.csv --radius-km 300
+```
+
+- 태풍마다 반경 안 관측소별 최근접 시각을 찾고, 최근접일 D 기준 D−1~D+1 강수 합·일 최대와 평균기온 변화(D−1~D+1 평균 − D−7~D−2 평균)를 낸다.
+- 열 이름은 포털 CSV(한글)와 API(영문) 표기를 모두 받고, CSV 인코딩은 UTF-8·CP949를 자동으로 고른다. 지점 이전 이력이 있으면 태풍 날짜에 운영 중이던 위치를 쓴다.
+- 일강수량 공란은 0으로 바꾸지 않는다(무강수와 결측을 원본만으로 구분할 수 없다). 창 안 3일이 모두 있을 때만 강수 합을 낸다.
+- 산출물: `land_events.csv`(태풍 × 관측소), `land_summary.json`(거리·풍속 ↔ 강수, 거리 ↔ 기온 변화 Spearman 상관).
 
 ### 3단계 — 성능 측정 (1년치 고정, 데스크탑 1대에서만)
 
@@ -180,7 +196,7 @@ python -m sstpipe.benchmark --years 2022 --modes serial,mp-decode --cores 1,2,3,
 2. 물리 코어 수(6) 이하의 동시 실행에서도 디코딩이 느려지는지 측정한다. → 측정 모드 `mp-decode`를 추가했다(위 3단계). 데스크탑 측정은 아직 하지 않았다.
 3. 10년치 데이터와 다중 노드 클러스터에서 코어 수별로 다시 측정해 고정비 비중이 줄어드는지 확인한다.
 4. 태풍별 이동 속도에 맞춘 비교 창과 연직 시어·혼합층 깊이 등의 변수를 더한다. → 비교 창은 `--window adaptive`로 구현했다(10년치 결과는 아직 실행하지 않음). 연직 시어·혼합층 깊이는 남아 있다.
-5. 태풍 궤적과 국내 기온·강수 관측을 연결할 수 있는지 검토한다.
+5. 태풍 궤적과 국내 기온·강수 관측을 연결할 수 있는지 검토한다. → `sstpipe.land`로 ASOS 일자료와 연결하는 경로를 만들었다(합성 데이터 테스트만, 실제 ASOS 자료로는 아직 실행하지 않음).
 
 ## 참고 자료
 
