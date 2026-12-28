@@ -3,6 +3,7 @@
 사용 예:
   python -m sstpipe.benchmark --years 2022 --cores 1,2,4,8 --repeats 3
   python -m sstpipe.benchmark --years 2022 --cores 1,2,4,8 --repeats 3 --drop-caches   # 콜드 캐시
+  python -m sstpipe.benchmark --years 2022 --modes serial,mp-decode --cores 1,2,3,4,5,6,8 --repeats 3   # 파일당 디코딩 시간
 
 측정 원칙:
 - 매 실행 별도 프로세스 (JVM/워커 재사용에 따른 이득 제거)
@@ -89,10 +90,16 @@ def main() -> None:
     df.to_csv(out_csv, index=False)
 
     cur = pd.DataFrame(rows)
-    med = cur.groupby(["mode", "cores"], as_index=False)["seconds"].median()
+    cols = ["seconds"] + (["decode_ms_median"] if "decode_ms_median" in cur.columns else [])
+    med = cur.groupby(["mode", "cores"], as_index=False)[cols].median()
     base = med.loc[med["mode"] == "serial", "seconds"]
     if len(base):
         med["speedup"] = (float(base.iloc[0]) / med["seconds"]).round(2)
+    if "decode_ms_median" in med.columns:
+        # 파일당 디코딩 시간이 1개 실행(serial) 대비 몇 배로 늘었는지: 1.0이면 동시 실행에 따른 감속 없음
+        d0 = med.loc[med["mode"] == "serial", "decode_ms_median"]
+        if len(d0) and float(d0.iloc[0]) > 0:
+            med["decode_slowdown"] = (med["decode_ms_median"] / float(d0.iloc[0])).round(2)
     print("\n" + med.to_string(index=False))
     if cur["checksum"].max() - cur["checksum"].min() > 0.05:   # float 누적 오차 허용
         print("⚠ 모드 간 checksum 불일치 — 결과 정합성 확인 필요:", cur.groupby("mode")["checksum"].first().to_dict())
